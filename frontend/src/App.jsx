@@ -23,7 +23,7 @@ export default function App() {
   const [xpBackup, setXpBackup] = useState(null); // Puan geri alma sistemi için yedek
 
   // --- YAPAY ZEKA DOĞRULAMA STATE'LERİ ---
-  const [aiVerification, setAiVerification] = useState(null); // Doğrulanacak görevi tutar {id, title}
+  const [aiVerification, setAiVerification] = useState(null); // Doğrulanacak görevi tutar {goalId, title}
   const [proofText, setProofText] = useState('');
   const [isAiChecking, setIsAiChecking] = useState(false);
 
@@ -113,56 +113,52 @@ export default function App() {
     setTimeout(() => setMessage(null), 3000);
   };
 
-  // 1. Kayıt Ol / Giriş Yap
+  // 1. Kayıt Ol / Giriş Yap (GERÇEK VERİTABANI MANTIĞI)
   const handleRegister = async (e) => {
     e.preventDefault();
-    const inputUsername = registerForm.username.trim().toLowerCase();
     setIsLoading(true);
 
-    const savedDataStr = localStorage.getItem(`oyun_data_${inputUsername}`);
-    if (savedDataStr) {
-      const parsed = JSON.parse(savedDataStr);
-      setCurrentUser(parsed.user);
-      setGoals(parsed.goals || []);
-      setCompletedGoals(parsed.completedGoals || []);
-      showMessage('Tekrar hoş geldin, ' + parsed.user.username + '!');
-      setIsLoading(false);
-      return;
-    }
+    const loginData = {
+      username: registerForm.username.trim().toLowerCase(),
+      password: registerForm.password
+    };
 
     try {
-      const response = await fetch(`${API_BASE_URL}/users/register`, {
+      // 1. ADIM: Önce Veritabanında Giriş Yapmayı (Login) Dene
+      const loginResponse = await fetch(`${API_BASE_URL}/users/login`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(registerForm)
+        body: JSON.stringify(loginData)
       });
 
-      if (response.ok) {
-        const userData = await response.json();
+      if (loginResponse.ok) {
+        // Kullanıcı veritabanında bulundu ve şifre doğru!
+        const userData = await loginResponse.json();
         setCurrentUser(userData);
-        setGoals([]);
-        setCompletedGoals([]);
-        showMessage('Başarıyla giriş yapıldı! Hoş geldin ' + userData.username);
+        showMessage('Tekrar hoş geldin, ' + userData.username + '!');
       } else {
-        throw new Error("Kullanıcı adı alınmış veya sunucu hatası.");
+        // 2. ADIM: Eğer giriş başarısızsa (kullanıcı yepyeni biriyse), Kayıt Olmayı (Register) Dene
+        const registerResponse = await fetch(`${API_BASE_URL}/users/register`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(loginData)
+        });
+
+        if (registerResponse.ok) {
+          const newUserData = await registerResponse.json();
+          setCurrentUser(newUserData);
+          showMessage('Aramıza hoş geldin, ' + newUserData.username + '!');
+        } else {
+          // Kullanıcı adı veritabanında var ama şifre yanlış girildiyse buraya düşer
+          showMessage('Şifreniz yanlış veya sunucu hatası!', 'error');
+        }
       }
     } catch (error) {
-      console.error("Kayıt hatası:", error);
-      const demoUser = {
-        id: Date.now(),
-        username: registerForm.username,
-        totalXp: 0,
-        weeklyXp: 0,
-        streakCount: 1,
-        currentLeague: { name: 'Bronz Lig', level: 1 }
-      };
-
-      setCurrentUser(demoUser);
-      setGoals([]);
-      setCompletedGoals([]);
-      showMessage('Demo modunda giriş yapıldı (Sunucuya bağlanılamadı).', 'warning');
+      console.error("Bağlantı hatası:", error);
+      showMessage('Sunucuya bağlanılamadı!', 'error');
+    } finally {
+      setIsLoading(false);
     }
-    setIsLoading(false);
   };
 
   // Çıkış Yap
@@ -191,7 +187,7 @@ export default function App() {
     setProofText('');
   };
 
-  // 3. Görevi Tamamlama (AI ONAYINDAN SONRA ÇALIŞIR)
+  // 3. Görevi Tamamlama (AI ONAYINDAN SONRA ÇALIŞIR VEYA BACKEND'E SENKRONİZE EDER)
   const handleAiSubmit = () => {
     if (!proofText.trim()) {
       showMessage('Lütfen görevi yaptığınıza dair kanıt/açıklama girin!', 'warning');
@@ -201,50 +197,73 @@ export default function App() {
     setIsAiChecking(true);
 
     // Yapay Zeka düşünme süresini simüle ediyoruz (2.5 saniye)
-    setTimeout(() => {
-      setIsAiChecking(false);
-
+    setTimeout(async () => {
       const goalId = aiVerification.goalId;
       const title = aiVerification.title;
-      setAiVerification(null); // Modalı kapat
 
       const now = new Date();
       const dateStr = now.toLocaleDateString('tr-TR', { day: 'numeric', month: 'short' });
       const timeStr = now.toLocaleTimeString('tr-TR', { hour: '2-digit', minute: '2-digit' });
       const completedRecord = { id: goalId, title: title, date: dateStr, time: timeStr, xp: fixedXp };
 
-      setGoals(prev => prev.filter(g => g.id !== goalId));
-      setCompletedGoals(prev => [completedRecord, ...prev]);
+      // Hesaplamaları önden yapıyoruz
+      const newWeeklyXp = currentUser.weeklyXp + fixedXp;
+      const newTotalXp = currentUser.totalXp + fixedXp;
+      let newLevel = currentUser.currentLeague?.level || 1;
+      let newLeagueName = currentUser.currentLeague?.name || 'Bronz Lig';
 
-      setCurrentUser(prev => {
-        const newWeeklyXp = prev.weeklyXp + fixedXp;
-        const newTotalXp = prev.totalXp + fixedXp;
-        let newLevel = prev.currentLeague?.level || 1;
-        let newLeagueName = prev.currentLeague?.name || 'Bronz Lig';
+      // Anında Terfi Kontrolü
+      let promoted = false;
+      while (true) {
+        if (newLevel === 1 && newWeeklyXp >= 1000) { newLevel = 2; newLeagueName = 'Gümüş Lig'; promoted = true; }
+        else if (newLevel === 2 && newWeeklyXp >= 2000) { newLevel = 3; newLeagueName = 'Altın Lig'; promoted = true; }
+        else if (newLevel === 3 && newWeeklyXp >= 4000) { newLevel = 4; newLeagueName = 'Platinium Lig'; promoted = true; }
+        else if (newLevel === 4 && newWeeklyXp >= 8000) { newLevel = 5; newLeagueName = 'Elmas Lig'; promoted = true; }
+        else break;
+      }
 
-        // Anında Terfi Kontrolü
-        let promoted = false;
-        while(true) {
-          if (newLevel === 1 && newWeeklyXp >= 1000) { newLevel = 2; newLeagueName = 'Gümüş Lig'; promoted = true; }
-          else if (newLevel === 2 && newWeeklyXp >= 2000) { newLevel = 3; newLeagueName = 'Altın Lig'; promoted = true; }
-          else if (newLevel === 3 && newWeeklyXp >= 4000) { newLevel = 4; newLeagueName = 'Platinium Lig'; promoted = true; }
-          else if (newLevel === 4 && newWeeklyXp >= 8000) { newLevel = 5; newLeagueName = 'Elmas Lig'; promoted = true; }
-          else break;
-        }
+      const updatedUser = {
+        ...currentUser,
+        totalXp: newTotalXp,
+        weeklyXp: newWeeklyXp,
+        currentLeague: { name: newLeagueName, level: newLevel }
+      };
 
-        if (promoted) {
-           showMessage(`🎉 İnanılmaz! ${newLeagueName}'e Yükseldin! 🏆`, 'success');
+      // --- BACKEND SENKRONİZASYONU ---
+      try {
+        const response = await fetch(`${API_BASE_URL}/users/update`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(updatedUser)
+        });
+
+        if (response.ok) {
+          const backendUserData = await response.json();
+          setCurrentUser(backendUserData); // Sunucudan gelen kesinleşmiş veriyi yazıyoruz
+
+          setGoals(prev => prev.filter(g => g.id !== goalId));
+          setCompletedGoals(prev => [completedRecord, ...prev]);
+
+          if (promoted) {
+             showMessage(`🎉 İnanılmaz! ${newLeagueName}'e Yükseldin! 🏆`, 'success');
+          } else {
+             showMessage(`AI Onayladı ve Veritabanına Kaydedildi! +${fixedXp} XP 🤖✨`, 'success');
+          }
         } else {
-           showMessage(`AI Onayladı! ${fixedXp} XP kazandın! 🤖✨`, 'success');
+          throw new Error("Puan backend'e gönderilemedi.");
         }
+      } catch (error) {
+        console.error("Veri senkronizasyon hatası:", error);
+        // Sunucu hatası durumunda oyunun aksamaması için yerel güncellemeyi koruyoruz
+        setCurrentUser(updatedUser);
+        setGoals(prev => prev.filter(g => g.id !== goalId));
+        setCompletedGoals(prev => [completedRecord, ...prev]);
+        showMessage('Puan yerel hafızaya yazıldı (Sunucu senkronizasyon hatası).', 'warning');
+      } finally {
+        setIsAiChecking(false);
+        setAiVerification(null); // Modalı kapat
+      }
 
-        return {
-          ...prev,
-          totalXp: newTotalXp,
-          weeklyXp: newWeeklyXp,
-          currentLeague: { name: newLeagueName, level: newLevel }
-        };
-      });
     }, 2500); // 2.5 saniye bekle
   };
 
@@ -276,7 +295,7 @@ export default function App() {
       let newLeagueName = prev.currentLeague?.name || 'Bronz Lig';
 
       let promoted = false;
-      while(true) {
+      while (true) {
         if (newLevel === 1 && newWeeklyXp >= 1000) { newLevel = 2; newLeagueName = 'Gümüş Lig'; promoted = true; }
         else if (newLevel === 2 && newWeeklyXp >= 2000) { newLevel = 3; newLeagueName = 'Altın Lig'; promoted = true; }
         else if (newLevel === 3 && newWeeklyXp >= 4000) { newLevel = 4; newLeagueName = 'Platinium Lig'; promoted = true; }
@@ -307,7 +326,7 @@ export default function App() {
       let newLeagueName = prev.currentLeague?.name || 'Bronz Lig';
 
       let demoted = false;
-      while(true) {
+      while (true) {
           if (newLevel === 5 && newWeeklyXp < 8000) { newLevel = 4; newLeagueName = 'Platinium Lig'; demoted = true; }
           else if (newLevel === 4 && newWeeklyXp < 4000) { newLevel = 3; newLeagueName = 'Altın Lig'; demoted = true; }
           else if (newLevel === 3 && newWeeklyXp < 2000) { newLevel = 2; newLeagueName = 'Gümüş Lig'; demoted = true; }
@@ -643,7 +662,6 @@ export default function App() {
                           </p>
                         </div>
                       </div>
-                      {/* AI Butonu (Yanında küçük ikon) */}
                       <button onClick={() => handleCompleteGoalClick(goal.id, goal.title)} className="bg-indigo-50 text-indigo-600 hover:bg-indigo-100 px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1 transition-colors">
                         <BrainCircuit size={14} /> Doğrula
                       </button>
@@ -705,7 +723,7 @@ export default function App() {
         </div>
       </main>
 
-      {/* --- YAPAY ZEKA DOĞRULAMA MODALI (POP-UP) --- */}
+      {/* --- YAPAY ZEKA DOĞRULAMA MODALU (POP-UP) --- */}
       {aiVerification && (
         <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-50 flex items-center justify-center p-4">
           <div className="bg-white rounded-2xl shadow-2xl max-w-md w-full overflow-hidden border border-slate-200">
